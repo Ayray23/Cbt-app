@@ -68,9 +68,15 @@ export async function GET(request) {
         id: doc.id, data: JSON.parse(JSON.stringify(doc.data())),
       }));
       const last = snapshot.docs.at(-1)?.id || null;
+      const childCollections = url.searchParams.get("children") === "yes"
+        ? (await Promise.all(snapshot.docs.map(async (doc) =>
+            (await doc.ref.listCollections()).map((child) => child.path),
+          ))).flat()
+        : [];
       return respond({
         collectionPath: path,
         documents,
+        childCollections,
         nextCursor: snapshot.size === limit ? last : null,
       });
     }
