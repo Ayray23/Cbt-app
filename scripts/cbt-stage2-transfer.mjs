@@ -10,7 +10,8 @@ const PRIVATE_DIR = join(homedir(), ".school-cbt-private");
 const usage = [
   "Stage 2 CBT historical snapshot migration",
   "  node scripts/cbt-stage2-transfer.mjs --plan",
-  "  node scripts/cbt-stage2-transfer.mjs --export",
+  "  node scripts/cbt-stage2-transfer.mjs --preflight",
+  "  node scripts/cbt-stage2-transfer.mjs --export --confirm-offline-reconciled",
   "  node scripts/cbt-stage2-transfer.mjs --verify /absolute/path/snapshot.json",
   "  node scripts/cbt-stage2-transfer.mjs --apply /absolute/path/snapshot.json --confirm-project eduqfhveigbazizeapkp",
   "Export needs FIREBASE_SERVICE_ACCOUNT_JSON and VITE_FIREBASE_PROJECT_ID.",
@@ -35,26 +36,54 @@ async function loadSnapshot(file) {
   console.log("Source document counts:", JSON.stringify(report.counts));
   return snapshot;
 }
-async function exportFirebase() {
+function requireFirebaseCredentials() {
   if (!process.env.FIREBASE_SERVICE_ACCOUNT_JSON || !process.env.VITE_FIREBASE_PROJECT_ID)
     throw new Error("Firebase Admin server credentials and expected Firebase project ID are required. Do not put them in a browser or GitHub.");
+}
+async function firebaseBackend() {
+  requireFirebaseCredentials();
   const { backend } = await import("../cbt-app/server/firebase-admin.mjs");
-  const { db } = backend();
+  return backend();
+}
+async function readCollection(db, name) {
+  const docs = [];
+  let last;
+  for (;;) {
+    let query = db.collection(name).orderBy("__name__").limit(200);
+    if (last) query = query.startAfter(last);
+    const page = await query.get();
+    docs.push(...page.docs.map((doc) => ({ id: doc.id, data: doc.data() })));
+    if (page.size < 200) break;
+    last = page.docs.at(-1);
+  }
+  return docs;
+}
+function assertSessionsComplete(sessions) {
+  const active = sessions.filter(({ data }) => data?.status === "started");
+  const incomplete = sessions.filter(({ data }) => data?.status !== "submitted");
+  if (active.length)
+    throw new Error(`${active.length} started exam session(s) still exist. Wait for them to finish before migration.`);
+  if (incomplete.length)
+    throw new Error(`${incomplete.length} non-submitted exam session(s) require review before migration.`);
+}
+async function preflightFirebase() {
+  const { db } = await firebaseBackend();
+  const sessions = await readCollection(db, "examSessions");
+  assertSessionsComplete(sessions);
+  console.log(`Firebase preflight passed: ${sessions.length} session(s), all submitted.`);
+  console.log("This cannot detect submissions stored only on student devices; reconcile those devices before export.");
+  return { db, sessions };
+}
+async function exportFirebase(flags) {
+  if (!flags.includes("--confirm-offline-reconciled"))
+    throw new Error("Explicit --confirm-offline-reconciled is required after checking student devices and the Offline Recovery page.");
+  const { db, sessions } = await preflightFirebase();
   const snap = {};
   // This is deliberately an operator-triggered export, not a scheduled
   // process. It reads Firestore and may consume quota: run only after the
   // current examination and once Firestore is healthy.
   for (const [name] of COLLECTIONS) {
-    const docs = [];
-    let last;
-    for (;;) {
-      let query = db.collection(name).orderBy("__name__").limit(200);
-      if (last) query = query.startAfter(last);
-      const page = await query.get();
-      docs.push(...page.docs.map((doc) => ({ id: doc.id, data: doc.data() })));
-      if (page.size < 200) break;
-      last = page.docs.at(-1);
-    }
+    const docs = name === "examSessions" ? sessions : await readCollection(db, name);
     snap[name] = docs;
     console.log(`Read ${name}: ${docs.length} document(s)`);
   }
@@ -93,12 +122,14 @@ async function applySnapshot(file, flags) {
   if (command.status !== 0) throw new Error(`PostgreSQL import failed; transaction rolled back: ${command.stderr?.slice(0, 2500)}`);
   console.log("Stage 2 import committed. Confirm database row counts and referential checks before any cutover.");
 }
-const [mode, path, ...flags] = process.argv.slice(2);
+const [mode, ...args] = process.argv.slice(2);
+const path = args.find((value) => !value.startsWith("--") && value !== DESTINATION_REF);
 try {
   if (mode === "--plan") console.log(usage);
-  else if (mode === "--export") await exportFirebase();
+  else if (mode === "--preflight") await preflightFirebase();
+  else if (mode === "--export") await exportFirebase(args);
   else if (mode === "--verify" && path) await loadSnapshot(path);
-  else if (mode === "--apply" && path) await applySnapshot(path, flags);
+  else if (mode === "--apply" && path) await applySnapshot(path, args);
   else throw new Error(usage);
 } catch (error) {
   console.error("Stage 2 stopped safely:", error.message);

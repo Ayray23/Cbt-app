@@ -17,19 +17,22 @@ The existing Firestore backend experienced resource-exhausted errors and student
 
 Prerequisites: trusted local admin computer, Node.js 24+, `psql` (PostgreSQL client) installed, and a securely-provided Firebase Admin service account plus the School-CBT PostgreSQL connection credentials. Keep all credentials outside GitHub. The export does not write to Firebase. The import writes only to `cbt_shadow`.
 
-1. From the project root, after exams have finished:
+1. From the project root, after exams have finished, run the lightweight session gate before reading the other collections:
 
    ```bash
    node scripts/cbt-stage2-transfer.mjs --plan
+   node scripts/cbt-stage2-transfer.mjs --preflight
    ```
+
+   The preflight must report that every Firestore session is submitted. It cannot inspect IndexedDB on student devices, so an administrator must also open the **Offline Recovery** page on every device used offline and reconcile or securely retain every pending submission receipt.
 
 2. With `FIREBASE_SERVICE_ACCOUNT_JSON` and `VITE_FIREBASE_PROJECT_ID` provided **privately** in the process environment:
 
    ```bash
-   node scripts/cbt-stage2-transfer.mjs --export
+   node scripts/cbt-stage2-transfer.mjs --export --confirm-offline-reconciled
    ```
 
-   It pages through eleven Firestore collections and writes an owner-only file to `~/.school-cbt-private/snapshot-*.json`. The output includes student personal data, exam answers, PIN digests, session proofs, audit history, and marking keys — do not share it, commit it, or upload it to a public site. The command aborts before saving if any active/non-submitted session is found or relationships cannot be mapped.
+   It checks sessions first, then pages through eleven Firestore collections and writes an owner-only file to `~/.school-cbt-private/snapshot-*.json`. The output includes student personal data, exam answers, PIN digests, session proofs, audit history, and marking keys — do not share it, commit it, or upload it to a public site. The command aborts before bulk reads if any active/non-submitted session is found, and aborts before saving if relationships cannot be mapped.
 
 3. Validate the private snapshot without touching either database:
 
